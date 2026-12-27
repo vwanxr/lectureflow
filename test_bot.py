@@ -34,3 +34,34 @@ b.model=lambda *a:'[]'
 try: b.quiz(src)
 except b.Problem: print('OK')
 else: raise AssertionError()
+b.model=fake
+b.env.update(CF_TOKEN='test',CF_ACCOUNT_ID='test')
+b.tg=lambda *a,**k:dict(file_path='sample')
+def mock(url,**kw):
+    if isinstance(url,str):
+        return b.io.BytesIO(data)
+    content=b.json.loads(url.data)['messages'][0]['content']
+    assert content[1]['image_url']['url'].startswith('data:image/jpeg;base64,')
+    return b.io.BytesIO(b.json.dumps(dict(choices=[dict(message=dict(content=ocr))])).encode())
+b.urllib.request.urlopen=mock
+def send(**kw):
+    b.handle(dict(message=dict(chat=dict(type='private',id=1),**kw)))
+ocr=src
+for kind in ('JPEG','PNG'):
+    buf=b.io.BytesIO()
+    b.Image.new('RGB',(32,32)).save(buf,kind)
+    data=buf.getvalue()
+    if kind=='JPEG': send(photo=[dict(file_id='1',width=32,height=32)])
+    else: send(document=dict(file_id='2',file_name='note.png'))
+assert len(b.pages)==2
+send(text='/undo')
+assert len(b.pages)==1
+ocr='[EMPTY]'
+try: send(photo=[dict(file_id='1',width=32,height=32)])
+except b.Problem: pass
+else: raise AssertionError()
+assert len(b.pages)==1
+send(text='/done')
+assert not b.pages and len(files)==3
+click('no')
+print('Photos OK')
