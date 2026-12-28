@@ -41,7 +41,7 @@ def mock(url,**kw):
     if isinstance(url,str):
         return b.io.BytesIO(data)
     content=b.json.loads(url.data)['messages'][0]['content']
-    assert content[1]['image_url']['url'].startswith('data:image/jpeg;base64,')
+    assert content[0]['image_url']['url'].startswith('data:image/jpeg;base64,')
     return b.io.BytesIO(b.json.dumps(dict(choices=[dict(message=dict(content=ocr))])).encode())
 b.urllib.request.urlopen=mock
 def send(**kw):
@@ -65,3 +65,33 @@ send(text='/done')
 assert not b.pages and len(files)==3
 click('no')
 print('Photos OK')
+def staged(url,**kw):
+    if isinstance(url,str): return b.io.BytesIO(data)
+    reason,txt=answers.pop(0)
+    return b.io.BytesIO(b.json.dumps(dict(choices=[dict(finish_reason=reason,message=dict(content=txt))])).encode())
+b.urllib.request.urlopen=staged
+def photo():
+    send(photo=[dict(file_id='1',width=32,height=32)])
+def button(action):
+    b.handle(dict(callback_query=dict(message=message(''),data=b.revision+':'+action,id=1)))
+answers=[('length','обрыв'),('stop','Тема 1')]
+photo()
+assert b.pages==['Тема 1']
+button('edit')
+send(text='Тема 2')
+button('pdf')
+assert 'Тема 2' in b.extract('x.pdf',files[-1]) and not b.pages
+answers=[('length','bad'),('length','bad'),('stop','Верх'),('stop','Низ'),('stop','А < Б & В<END_OCR>')]
+photo()
+photo()
+assert b.pages==['Верх\nНиз','А < Б & В']
+button('pdf')
+result=b.extract('x.pdf',files[-1])
+assert result.index('Верх') < result.index('Низ') < result.index('А < Б & В') and 'bad' not in result
+assert len(b.PdfReader(b.io.BytesIO(files[-1])).pages)==2
+answers=[('length','bad'),('length','bad'),('length','bad')]
+try: photo()
+except b.Problem: pass
+else: raise AssertionError()
+assert not b.pages
+print('Retry, split, edit, short and multi-page PDF OK')
