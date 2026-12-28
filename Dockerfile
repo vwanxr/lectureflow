@@ -6,11 +6,11 @@ RUN apt-get update && \
 
 WORKDIR /bot
 
-RUN pip install --no-cache-dir gunicorn pillow reportlab pypdf python-docx
+RUN pip install --no-cache-dir gunicorn pillow reportlab pypdf python-docx matplotlib==3.10.8 pymupdf
 
 COPY bot.py .
 
-ENV HOME=/tmp
+ENV HOME=/tmp MPLCONFIGDIR=/tmp/mpl MPLBACKEND=Agg
 
 USER nobody
 

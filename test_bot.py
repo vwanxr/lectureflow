@@ -9,6 +9,7 @@ b.sendpdf=files.append
 b.tg=lambda *a,**k: None
 src=Path('example.txt').read_text()
 def fake(task,source):
+    if "END_REVIEW" in task: return "END_REVIEW"
     calls.append(task)
     if 'JSON' in task:
         return b.json.dumps([dict(q=str(i),a=['а','б','в'],i=1,why='Проверка') for i in range(5)])
@@ -95,3 +96,37 @@ except b.Problem: pass
 else: raise AssertionError()
 assert not b.pages
 print('Retry, split, edit, short and multi-page PDF OK')
+
+# OCR -> semantic correction -> formatted preview -> recover original -> PDF
+photos=[]
+def upload(blob,photo=False):
+    (photos if photo else files).append(blob)
+b.sendpdf=upload
+def check(task,source):
+    return 'FIX|$2+2=5$|$2+2=4$|Ошибка сложения\nEND_REVIEW'
+b.model=check
+answers=[('stop','Сумма $2+2=5$'),('stop',r'$$\sqrt{9}=3$$')]
+photo()
+assert b.pages==['Сумма $2+2=4$'] and photos[0].startswith(b'\x89PNG')
+button('changes')
+button('restore')
+assert b.pages==['Сумма $2+2=5$']
+button('apply')
+photo()
+button('prev')
+assert b.at==0
+button('edit')
+send(text=r'$$\frac{1}{2}+\frac{1}{2}=1$$')
+button('next')
+assert b.at==1
+button('pdf')
+assert not b.pages and not b.originals
+import fitz
+with fitz.open(stream=files[-1],filetype='pdf') as doc:
+    assert len(doc)==2 and all(p.get_images() for p in doc)
+w=[]
+b.transcript_pdf([r'$\unknowncommand{z}$'],w)
+assert w
+b.model=lambda *_:'broken response'
+assert b.review('А')[0]=='А'
+print('Math preview, corrections, fallback, restore, navigation and PDF OK')
