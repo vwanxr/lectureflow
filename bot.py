@@ -689,6 +689,10 @@ def app(e,start):
         start('200 OK',[])
         return []
 
+    if e['REQUEST_METHOD']=='GET' and e.get('PATH_INFO')=='/health':
+        start('200 OK',[('Content-Type','application/json; charset=utf-8'),('Cache-Control','no-store')])
+        return [json.dumps(dict(server='online',telegram=webhook_status,
+                                version=env.get('RENDER_GIT_COMMIT','unknown')[:7])).encode()]
     status='200 OK'
     if e['REQUEST_METHOD']=='POST':
         if e['PATH_INFO']!='/telegram' or not secret or not secrets.compare_digest(e.get('HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN',''),secret):
@@ -720,17 +724,39 @@ def app(e,start):
     start(status,[('Content-Type','text/plain')])
     return [b'LectureFlow']
 
+webhook_status='connecting'
+
+def connect_telegram(url,wait=None):
+    """Keep the HTTP handler available during Telegram timeouts."""
+    global webhook_status
+    if wait is None:
+        import time
+        wait=time.sleep
+    delay=2
+    while True:
+        try:
+            ok=post(base+'setWebhook',dict(url=url,secret_token=secret,max_connections=1,
+                    allowed_updates=['message','callback_query']),timeout=8)
+            if ok is not True: raise ValueError()
+            webhook_status='registered'
+            print('Webhook ready',env.get('RENDER_GIT_COMMIT','')[:7],flush=True)
+        except Exception as err:
+            webhook_status='retrying'
+            print('Webhook setup retry',type(err).__name__,getattr(err,'code',None),flush=True)
+            wait(delay)
+            delay=min(delay*2,120)
+            continue
+        try:
+            info=post(base+'getWebhookInfo',{},timeout=5)
+            matches=info.get('url')==url
+            print('Webhook check','url_match',matches,'pending',info.get('pending_update_count'),
+                  'last_error_time',info.get('last_error_date'),flush=True)
+            webhook_status='ready' if matches else 'url_mismatch'
+        except Exception as err:
+            print('Webhook check failed',type(err).__name__,flush=True)
+        return
+
 if env.get('RENDER_EXTERNAL_URL'):
     if not token or len(secret)<24: raise RuntimeError('Check BOT_TOKEN and WEBHOOK_SECRET')
-    try:
-        tg('setWebhook',url=env['RENDER_EXTERNAL_URL']+'/telegram',secret_token=secret,max_connections=1,allowed_updates=['message','callback_query'])
-    except Exception as e:
-        raise RuntimeError('Webhook setup failed. Check BOT_TOKEN and WEBHOOK_SECRET') from None
     threading.Thread(target=worker,daemon=True).start()
-    print('Webhook ready',env.get('RENDER_GIT_COMMIT','')[:7],flush=True)
-    try:
-        info=post(base+'getWebhookInfo',{},timeout=5)
-        print('Webhook check', 'url_match',info.get('url')==env['RENDER_EXTERNAL_URL']+'/telegram',
-              'pending',info.get('pending_update_count'), 'last_error_time',info.get('last_error_date'),flush=True)
-    except Exception as err:
-        print('Webhook check failed',type(err).__name__,flush=True)
+    threading.Thread(target=connect_telegram,args=(env['RENDER_EXTERNAL_URL'].rstrip('/')+'/telegram',),daemon=True).start()

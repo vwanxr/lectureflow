@@ -269,3 +269,16 @@ with patch.object(b,'post',side_effect=TimeoutError()):
     fallback=b.json.loads(b.app(env,lambda *a:None)[0])
     assert fallback['method']=='sendMessage' and 'LectureFlow' in fallback['text']
 print('Start aliases and fallback OK')
+
+def health():
+    return b.json.loads(b.app(dict(REQUEST_METHOD='GET',PATH_INFO='/health'),lambda *a:None)[0])
+attempts=[]
+def retry(seconds):
+    attempts.append(seconds)
+    assert health()['telegram']=='retrying'
+    assert 'LectureFlow' in incoming(71,'/start')['text']
+with patch.object(b,'post',side_effect=[TimeoutError(),True,{'url':'https://example.invalid/telegram'}]):
+    b.connect_telegram('https://example.invalid/telegram',wait=retry)
+assert attempts==[2] and health()['telegram']=='ready'
+assert set(health())=={'server','telegram','version'}
+print('Non-blocking webhook retry OK')
