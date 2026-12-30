@@ -300,8 +300,17 @@ def filename(title):
     return title+'.pdf'
 
 def finish(title):
+    global at
     name=filename(title)
-    sendpdf(pending['blob'],filename=name)
+    blob=pending['blob']
+    if pending['from_pages']:
+        try: blob=transcript_pdf(pages,title=name[:-4])
+        except equations.Invalid as err:
+            pending.clear()
+            at=err.page
+            say(f'На странице {at+1} не удалось набрать формулу. Проверь скобки и команды через «Исправить». Черновик сохранён.\n\n'+str(err)[:450])
+            return controls()
+    sendpdf(blob,filename=name)
     source=pending['source']
     if pending['from_pages']: reset_pages()
     pending.clear()
@@ -325,20 +334,39 @@ def markup(line,folder,warnings):
         parts[j]=f'<img src="{path}" width="{w*scale}" height="{h*scale}" valign="middle"/>'
     return ''.join(parts)
 
-def transcript_pdf(sheets,warnings=None):
+def transcript_pdf(sheets,warnings=None,title=''):
     with tempfile.TemporaryDirectory() as folder:
-        return build_pdf(sheets,folder,[] if warnings is None else warnings)
+        return build_pdf(sheets,folder,[] if warnings is None else warnings,title)
 
-def build_pdf(sheets,folder,warnings):
+def build_pdf(sheets,folder,warnings,title):
     from reportlab.platypus import PageBreak, XPreformatted, Spacer
     from reportlab.lib.pagesizes import A4
     pdfmetrics.registerFont(TTFont('Book','/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'))
     out=io.BytesIO()
-    doc=SimpleDocTemplate(out,pagesize=A4,leftMargin=48,rightMargin=48,topMargin=74,bottomMargin=60,title='Мои записи')
+    doc=SimpleDocTemplate(out,pagesize=A4,leftMargin=48,rightMargin=48,topMargin=74,bottomMargin=60,title=title or 'LectureFlow')
     def frame(c,d):
         c.setFont('Book',10)
         c.setFillColorRGB(.08,.39,.39)
-        c.drawString(54,A4[1]-47,'LECTUREFLOW    /    Мои записи')
+        c.drawString(54,A4[1]-47,'LECTUREFLOW')
+        if title:
+            prefix='LECTUREFLOW    /    '
+            x=54+pdfmetrics.stringWidth(prefix,'Book',10)
+            c.drawString(54+pdfmetrics.stringWidth('LECTUREFLOW    ','Book',10),A4[1]-47,'/')
+            width=A4[0]-54-x
+            size=min(10,width*10/max(1,pdfmetrics.stringWidth(title,'Book',10)))
+            if size>=8:
+                c.setFont('Book',size)
+                c.drawString(x,A4[1]-47,title)
+            else:
+                lines=['']
+                for char in title:
+                    if pdfmetrics.stringWidth(lines[-1]+char,'Book',8)>width:
+                        lines.append('')
+                    lines[-1]+=char
+                c.setFont('Book',8)
+                for i,line in enumerate(lines):
+                    c.drawString(x,A4[1]-47+10*(len(lines)-1-i),line)
+            c.setFont('Book',10)
         c.setStrokeColorRGB(.73,.84,.83)
         c.line(54,A4[1]-58,A4[0]-54,A4[1]-58)
         c.drawRightString(A4[0]-54,32,str(d.page))
@@ -577,12 +605,7 @@ def handle(u):
         if not pages: return controls()
         source='\n\n'.join(pages)
         editing=False
-        try: blob=transcript_pdf(pages)
-        except equations.Invalid as err:
-            at=err.page
-            say(f'На странице {at+1} не удалось набрать формулу. Проверь скобки и команды через «Исправить». Черновик сохранён.\n\n'+str(err)[:450])
-            return controls()
-        return ask_name(blob,source,True)
+        return ask_name(None,source,True)
     if editing:
         if not cmd.strip() or cmd.startswith('/'): return say('Пришли исправленный текст или нажми /back.')
         if len('\n\n'.join(pages[:at]+[cmd]+pages[at+1:]))>16000: return say('Слишком много текста. Сократи страницу или нажми /back.')

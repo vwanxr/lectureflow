@@ -233,3 +233,19 @@ b.jobs.get()
 b.jobs.task_done()
 assert b.app({'REQUEST_METHOD':'HEAD'},lambda *a:None)==[]
 print('Fast commands OK')
+
+def capture_named(blob,filename):
+    with fitz.open(stream=blob,filetype='pdf') as doc:
+        assert len(doc)==2
+        assert doc.metadata['title']==filename[:-4]
+        for page in doc:
+            header=page.get_text(clip=fitz.Rect(0,0,page.rect.width,59))
+            assert filename[:-4] in header.replace('\n',''),header
+            assert 'Мои записи' not in header and '.pdf' not in header
+b.sendpdf=capture_named
+b.say=lambda *args: sent.append(args[0])
+for title in ['Интегралы. Лекция 3.pdf','Ш'*80,'LectureFlow']:
+    b.pages.extend(['Первая','Вторая'])
+    send(text='/done')
+    b.finish(title)
+print('Named headers OK')
