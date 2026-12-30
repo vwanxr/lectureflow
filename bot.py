@@ -1,7 +1,10 @@
 import equations
 import os, json, io, secrets, threading, urllib.request, urllib.error
-from queue import Queue
-from collections import deque
+from queue import Queue, Empty
+from collections import deque, Counter
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from time import monotonic
 from xml.sax.saxutils import escape
 from reportlab.platypus import SimpleDocTemplate, Paragraph
 from reportlab.lib.styles import ParagraphStyle
@@ -13,12 +16,65 @@ from docx import Document
 env = os.environ
 token = env.get('BOT_TOKEN','')
 secret = env.get('WEBHOOK_SECRET','')
-owner = env.get('OWNER_ID','').strip()
 base = 'https://api.telegram.org/bot'+token+'/'
 jobs = Queue(24)
 seen = deque(maxlen=300)
-lock = threading.Lock()
-session = {}
+lock = threading.RLock()
+busy_chats = Counter()
+CHAT_TTL = 2 * 60 * 60
+MAX_CHATS = 64
+MAX_CHAT_JOBS = 3
+
+@dataclass
+class ChatState:
+    chat_id: str
+    touched: float = field(default_factory=monotonic)
+    session: dict = field(default_factory=dict)
+    pages: list = field(default_factory=list)
+    originals: list = field(default_factory=list)
+    revisions: list = field(default_factory=list)
+    reports: list = field(default_factory=list)
+    pending: dict = field(default_factory=dict)
+    revision: str = ''
+    editing: bool = False
+    at: int = 0
+
+chats = {}
+active_chat = ContextVar('active_chat')
+
+def state():
+    return active_chat.get()
+
+def expire_chats(now):
+    # Caller holds lock; queued and processing sessions must not be discarded.
+    for key, value in list(chats.items()):
+        if not busy_chats[key] and now - value.touched >= CHAT_TTL:
+            del chats[key]
+
+def get_state(uid):
+    """Only private-chat IDs from authenticated updates identify sessions."""
+    with lock:
+        now = monotonic()
+        expire_chats(now)
+        if uid not in chats:
+            if len(chats) >= MAX_CHATS:
+                # Reuse an idle slot only if it holds no unsaved draft or test.
+                idle = [key for key, value in chats.items()
+                        if not busy_chats[key] and not (value.pages or value.pending or value.session)]
+                if not idle:
+                    raise Problem('Сейчас много активных пользователей. Попробуй немного позже.')
+                del chats[min(idle, key=lambda key: chats[key].touched)]
+            chats[uid] = ChatState(uid)
+        chats[uid].touched = now
+        return chats[uid]
+
+def chat_id(update):
+    msg = (update.get('callback_query') or {}).get('message') or update.get('message') or {}
+    chat = msg.get('chat') or {}
+    if chat.get('type') == 'private' and isinstance(chat.get('id'), int):
+        return str(chat['id'])
+    return None
+
 class Problem(Exception): pass
 
 def post(url, data, headers=None, timeout=150):
@@ -33,16 +89,18 @@ def tg(method, **data):
     return post(base+method,data)
 
 def say(text,buttons=None):
+    s=state()
     kw = {}
     if buttons:
         rows=buttons if isinstance(buttons[0],list) else [buttons]
         kw['reply_markup']={'inline_keyboard':[[dict(text=t,callback_data=d) for t,d in row] for row in rows]}
-    tg('sendMessage',chat_id=owner,text=text,**kw)
+    tg('sendMessage',chat_id=s.chat_id,text=text,**kw)
 
 def sendpdf(blob,photo=False,filename='LectureFlow.pdf'):
+    s=state()
     field,name,mime,method=('photo','page.png','image/png','sendPhoto') if photo else ('document',filename,'application/pdf','sendDocument')
     b = secrets.token_hex(16)
-    body = (f'--{b}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{owner}\r\n'
+    body = (f'--{b}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{s.chat_id}\r\n'
             f'--{b}\r\nContent-Disposition: form-data; name="{field}"; filename="{name}"\r\n'
             f'Content-Type: {mime}\r\n\r\n').encode()+blob+f'\r\n--{b}--\r\n'.encode()
     req = urllib.request.Request(base+method,body,{'Content-Type':'multipart/form-data; boundary='+b})
@@ -89,7 +147,6 @@ def extract(name,blob):
 import base64
 from PIL import Image, ImageOps
 
-pages = []
 def is_image(msg):
     d=msg.get('document',{})
     return bool(msg.get('photo')) or d.get('mime_type') in ('image/jpeg','image/png') or d.get('file_name','').lower().endswith(('.jpg','.jpeg','.png'))
@@ -186,12 +243,6 @@ def recognize(blob):
 
 import re, tempfile
 
-revision=''
-editing=False
-at=0
-originals=[]
-revisions=[]
-reports=[]
 
 def review(raw):
     task=r"""Проверь расшифровку учебной страницы. Исправь явные ошибки OCR, грамматики, смысла, терминов и вычислений. Проверяй равенства и рассуждения по шагам. Не решай задачи за автора, не изменяй условия, не дополняй и не сокращай. При сомнении только предупреди. Оформи математические записи как LaTeX в $...$ или $$...$$ на одной строке. Используй простые команды, без окружений. Верни только строки следующего формата:
@@ -229,21 +280,22 @@ def chunks(text):
     for i in range(0,len(text),1900): say(text[i:i+1900])
 
 def controls():
-    global revision
-    revision=secrets.token_hex(5)
-    if not pages: return say('Пришли фото первой страницы.',[('Как пользоваться','info')])
+    s=state()
+    s.revision=secrets.token_hex(5)
+    if not s.pages: return say('Пришли фото первой страницы.',[('Как пользоваться','info')])
     rows=[]
-    if len(pages)>1:
-        rows.append([('‹ Назад','prev'),(f'{at+1} из {len(pages)}','view'),('Вперёд ›','next')])
+    if len(s.pages)>1:
+        rows.append([('‹ Назад','prev'),(f'{s.at+1} из {len(s.pages)}','view'),('Вперёд ›','next')])
     rows.extend([[('📄 Создать PDF','pdf'),('＋ Ещё фото','add')],
                  [('Правки ИИ','changes'),('Исправить','edit')],
                  [('Удалить страницу','ask'),('Помощь','help')]])
-    say(f'Страница {at+1} из {len(pages)} · В PDF войдут все страницы по порядку.',
-        [[(t,revision+':'+a) for t,a in row] for row in rows])
+    say(f'Страница {s.at+1} из {len(s.pages)} · В PDF войдут все страницы по порядку.',
+        [[(t,s.revision+':'+a) for t,a in row] for row in rows])
 
 def preview():
-    text=pages[at]
-    say(f'Страница {at+1} · '+('С правками ИИ' if text==revisions[at] and text!=originals[at] else 'Текущая версия'))
+    s=state()
+    text=s.pages[s.at]
+    say(f'Страница {s.at+1} · '+('С правками ИИ' if text==s.revisions[s.at] and text!=s.originals[s.at] else 'Текущая версия'))
     if '$' in equations.normalize(text) or '\\[' in text or '\\(' in text:
         try:
             import fitz
@@ -253,43 +305,44 @@ def preview():
         except Exception:
             chunks(text)
     else: chunks(text)
-    if text==originals[at]==revisions[at] and reports[at].startswith('Проверка ИИ'): say(reports[at])
-    elif 'Проверь вручную' in reports[at]: say('Есть замечания. Открой «Правки ИИ».')
+    if text==s.originals[s.at]==s.revisions[s.at] and s.reports[s.at].startswith('Проверка ИИ'): say(s.reports[s.at])
+    elif 'Проверь вручную' in s.reports[s.at]: say('Есть замечания. Открой «Правки ИИ».')
     controls()
 
 def add_page(msg):
-    global at
-    if len(pages)>=10: raise Problem('Уже 10 страниц. Нажми /done для создания PDF.')
+    s=state()
+    if len(s.pages)>=10: raise Problem('Уже 10 страниц. Нажми /done для создания PDF.')
     say('Читаю почерк и формулы…')
     raw=read_page(msg)
-    if len('\n\n'.join(pages+[raw]))>16000: raise Problem('Лимит 16 000 знаков. Создай PDF для предыдущих страниц.')
+    if len('\n\n'.join(s.pages+[raw]))>16000: raise Problem('Лимит 16 000 знаков. Создай PDF для предыдущих страниц.')
     say('Проверяю смысл, обозначения и вычисления…')
     text,report=review(raw)
-    if len('\n\n'.join(pages+[text]))>16000:
+    if len('\n\n'.join(s.pages+[text]))>16000:
         text,report=raw,'Проверка ИИ превысила лимит документа. Оставлена расшифровка.'
-    originals.append(raw)
-    revisions.append(text)
-    reports.append(report)
-    pages.append(text)
-    at=len(pages)-1
+    s.originals.append(raw)
+    s.revisions.append(text)
+    s.reports.append(report)
+    s.pages.append(text)
+    s.at=len(s.pages)-1
     preview()
 
 def reset_pages():
-    global at, editing
-    at=0
-    editing=False
-    for items in (pages,originals,revisions,reports): items.clear()
+    s=state()
+    s.at=0
+    s.editing=False
+    for items in (s.pages,s.originals,s.revisions,s.reports): items.clear()
 
-pending={}
 
 def ask_name(blob,source,from_pages):
-    pending.update(blob=blob,source=source,from_pages=from_pages,key=secrets.token_hex(6))
+    s=state()
+    s.pending.update(blob=blob,source=source,from_pages=from_pages,key=secrets.token_hex(6))
     name_prompt()
 
 def name_prompt():
-    k=pending['key']
+    s=state()
+    k=s.pending['key']
     say('📄 Как назвать PDF?\n\nНапиши название одним сообщением, например «Интегралы · лекция 3». Расширение .pdf добавлю сам.',
-        [[('Оставить LectureFlow.pdf',k+':default')],[('К страницам' if pending['from_pages'] else 'Отменить экспорт',k+':return')]])
+        [[('Оставить LectureFlow.pdf',k+':default')],[('К страницам' if s.pending['from_pages'] else 'Отменить экспорт',k+':return')]])
 
 def filename(title):
     title=re.sub(r'[\x00-\x1f\x7f/\\:*?"<>|\u202a-\u202e\u2066-\u2069]',' ',title)
@@ -300,24 +353,24 @@ def filename(title):
     return title+'.pdf'
 
 def finish(title):
-    global at
+    s=state()
     name=filename(title)
-    blob=pending['blob']
-    if pending['from_pages']:
-        try: blob=transcript_pdf(pages,title=name[:-4])
+    blob=s.pending['blob']
+    if s.pending['from_pages']:
+        try: blob=transcript_pdf(s.pages,title=name[:-4])
         except equations.Invalid as err:
-            pending.clear()
-            at=err.page
-            say(f'На странице {at+1} не удалось набрать формулу. Проверь скобки и команды через «Исправить». Черновик сохранён.\n\n'+str(err)[:450])
+            s.pending.clear()
+            s.at=err.page
+            say(f'На странице {s.at+1} не удалось набрать формулу. Проверь скобки и команды через «Исправить». Черновик сохранён.\n\n'+str(err)[:450])
             return controls()
     sendpdf(blob,filename=name)
-    source=pending['source']
-    if pending['from_pages']: reset_pages()
-    pending.clear()
-    session.clear()
+    source=s.pending['source']
+    if s.pending['from_pages']: reset_pages()
+    s.pending.clear()
+    s.session.clear()
     if len(source)<120: return say('Готово! Для нового документа пришли ещё фото.')
     key=secrets.token_hex(5)
-    session.update(key=key,source=source)
+    s.session.update(key=key,source=source)
     say('Проверить знания по записям?',[('Пройти тест',key+':yes'),('Завершить',key+':no')])
 
 def markup(line,folder,warnings):
@@ -397,6 +450,7 @@ def getsource(msg):
         path=tg('getFile',file_id=d['file_id'])['file_path']
         with urllib.request.urlopen('https://api.telegram.org/file/bot'+token+'/'+path,timeout=40) as r:
             blob=r.read(2000001)
+        if len(blob)>2000000: raise Problem('Файл больше 2 МБ.')
         try: text=extract(name,blob)
         except Problem: raise
         except Exception: raise Problem('Не удалось прочитать файл. Проверь формат, кодировку UTF-8 и пароль.')
@@ -477,18 +531,19 @@ def quiz(source):
             raise Problem('Не получилось собрать пять корректных вопросов. Попробуй ещё раз.')
 
 def deliver_quiz():
-    key=session['key']
-    if 'items' not in session:
+    s=state()
+    key=s.session['key']
+    if 'items' not in s.session:
         try:
-            items=quiz(session['source'])
+            items=quiz(s.session['source'])
         except Problem as exc:
             return say(str(exc),[('Попробовать снова',key+':yes'),('Завершить',key+':no')])
-        session.update(items=items,n=0,score=0)
+        s.session.update(items=items,n=0,score=0)
     try:
-        if session['n']==5:
-            score=session['score']
+        if s.session['n']==5:
+            score=s.session['score']
             say(f'Результат — {score} из 5 ({score*20}%). Пришли следующую лекцию.')
-            session.clear()
+            s.session.clear()
         else: question()
     except Exception as exc:
         print('Quiz delivery',type(exc).__name__,getattr(exc,'code',None),flush=True)
@@ -496,13 +551,25 @@ def deliver_quiz():
             [('Продолжить',key+':yes'),('Завершить',key+':no')])
 
 def question():
-    n=session['n']
-    v=session['items'][n]
+    s=state()
+    n=s.session['n']
+    v=s.session['items'][n]
     say(f'{n+1}/5. '+v['q']+'\n'+'\n'.join(f'{j+1}. {a}' for j,a in enumerate(v['a'])),
-        [(str(j+1),session['key']+f':{n}:{j}') for j in range(3)])
+        [(str(j+1),s.session['key']+f':{n}:{j}') for j in range(3)])
 
 def handle(u):
-    global editing,at
+    uid = chat_id(u)
+    if uid is None: return
+    chat = get_state(uid)
+    ctx = active_chat.set(chat)
+    try:
+        return handle_private(u)
+    finally:
+        chat.touched = monotonic()
+        active_chat.reset(ctx)
+
+def handle_private(u):
+    s=state()
     cb=u.get('callback_query',{})
     msg=cb.get('message') or u.get('message',{})
     chat=msg.get('chat',{})
@@ -511,109 +578,108 @@ def handle(u):
     if msg.get('text')=='/id':
         tg('sendMessage',chat_id=uid,text='Твой ID — '+uid)
         return
-    if uid!=owner: return
     if cb:
         try: tg('answerCallbackQuery',callback_query_id=cb['id'])
         except Exception: pass
         key,_,action=cb.get('data','').partition(':')
-        if pending:
-            if key!=pending['key']: return name_prompt()
+        if s.pending:
+            if key!=s.pending['key']: return name_prompt()
             if action=='default': return finish('LectureFlow')
             if action=='return':
-                pending.clear()
-                return controls() if pages else say('Экспорт отменён. Пришли новый материал.')
+                s.pending.clear()
+                return controls() if s.pages else say('Экспорт отменён. Пришли новый материал.')
             return name_prompt()
         if key=='info': return handle(dict(message=dict(chat=chat,text='/help')))
         if action in ('pdf','edit','undo','view','prev','next','add','changes','restore','apply','ask','help','back','raw'):
-            if key!=revision or not pages: return say('Эта кнопка устарела. Открой /start для текущего меню.')
+            if key!=s.revision or not s.pages: return say('Эта кнопка устарела. Открой /start для текущего меню.')
             if action in ('view','prev','next'):
-                editing=False
-                at=(at+{'view':0,'prev':-1,'next':1}[action])%len(pages)
+                s.editing=False
+                s.at=(s.at+{'view':0,'prev':-1,'next':1}[action])%len(s.pages)
                 return preview()
             if action=='add':
-                editing=False
+                s.editing=False
                 return say('Пришли следующее фото в этот чат. Оно добавится в конец документа.',[('Вернуться',key+':back')])
             if action=='changes':
-                chunks('Проверка ИИ\n\n'+reports[at])
+                chunks('Проверка ИИ\n\n'+s.reports[s.at])
                 return say('Выбери версию страницы. Замена отменит ручные правки.',
                     [[('Посмотреть оригинал',key+':raw')],[('Оставить оригинал',key+':restore'),('Версия ИИ',key+':apply')],[('Назад',key+':back')]])
             if action=='raw':
-                chunks(originals[at])
+                chunks(s.originals[s.at])
                 return say('Это исходный текст. Документ не изменён.',[('К правкам',key+':changes')])
             if action in ('restore','apply'):
-                editing=False
-                pages[at]=(originals if action=='restore' else revisions)[at]
+                s.editing=False
+                s.pages[s.at]=(s.originals if action=='restore' else s.revisions)[s.at]
                 return preview()
             if action=='ask':
-                return say(f'Удалить страницу {at+1}?',[('Да, удалить',key+':undo'),('Отмена',key+':back')])
+                return say(f'Удалить страницу {s.at+1}?',[('Да, удалить',key+':undo'),('Отмена',key+':back')])
             return handle(dict(message=dict(chat=chat,text='/done' if action=='pdf' else '/'+action)))
-        if key!=session.get('key'): return say('Кнопка устарела. Пришли материал заново или используй последний вопрос.')
+        if key!=s.session.get('key'): return say('Кнопка устарела. Пришли материал заново или используй последний вопрос.')
         if action=='no':
-            session.clear()
+            s.session.clear()
             return say('Готово. PDF остаётся в чате.')
         if action=='yes':
-            if 'items' not in session: say('Составляю пять вопросов…')
+            if 'items' not in s.session: say('Составляю пять вопросов…')
             return deliver_quiz()
-        if 'items' not in session or session['n']>=5: return
-        n=session['n']
+        if 'items' not in s.session or s.session['n']>=5: return
+        n=s.session['n']
         if action not in [f'{n}:{j}' for j in range(3)]: return
-        v=session['items'][n]
+        v=s.session['items'][n]
         ok=int(action[-1])==v['i']
         say(('Верно! ' if ok else 'Правильный ответ — '+v['a'][v['i']]+'. ')+v['why'])
-        session['score']+=int(ok)
-        session['n']+=1
+        s.session['score']+=int(ok)
+        s.session['n']+=1
         return deliver_quiz()
     cmd=msg.get('text','')
-    if pending:
+    if s.pending:
         if cmd=='/cancel':
-            pending.clear()
-            return controls() if pages else say('Экспорт отменён.')
+            s.pending.clear()
+            return controls() if s.pages else say('Экспорт отменён.')
         if not cmd.strip() or cmd.startswith('/'): return name_prompt()
         return finish(cmd)
     if cmd=='/quiz':
-        if not session: return say('Сначала создай PDF по записям. После перезапуска сервера тест нужно создать заново.')
+        if not s.session: return say('Сначала создай PDF по записям. После перезапуска сервера тест нужно создать заново.')
         return deliver_quiz()
     if cmd=='/start':
-        editing=False
+        s.editing=False
         say(WELCOME,[('Как пользоваться','info')])
-        if pages: controls()
+        if s.pages: controls()
         return
     if cmd=='/help':
-        editing=False
-        say('📷 Снимай по одной странице и отправляй по порядку. До 10 фото JPEG/PNG по 8 МБ и 16 000 знаков.\n\n«Правки ИИ» покажут, что изменилось. Проверь знаки, степени и числа. Для ручной правки пиши формулы в $...$, например $x^2$ или $\\frac{1}{2}$.\n\n«Создать PDF» объединит все страницы и предложит выбрать имя файла. После сохранения можно пройти тест.\n\nТекстовые PDF, DOCX и TXT до 2 МБ обрабатываются отдельно. /quiz — продолжить тест. Черновик хранится до перезапуска. /cancel очистит его.')
-        if pages: controls()
+        s.editing=False
+        say('📷 Снимай по одной странице и отправляй по порядку. До 10 фото JPEG/PNG по 8 МБ и 16 000 знаков.\n\n«Правки ИИ» покажут, что изменилось. Проверь знаки, степени и числа. Для ручной правки пиши формулы в $...$, например $x^2$ или $\\frac{1}{2}$.\n\n«Создать PDF» объединит все страницы и предложит выбрать имя файла. После сохранения можно пройти тест.\n\nТекстовые PDF, DOCX и TXT до 2 МБ обрабатываются отдельно. /quiz — продолжить тест. Черновик хранится до 2 часов бездействия или до перезапуска. /cancel очистит его.')
+        if s.pages: controls()
         return
     if cmd=='/cancel':
-        session.clear()
+        s.session.clear()
         reset_pages()
         return say('Черновик очищен. Пришли новое фото.')
     if cmd=='/undo':
-        editing=False
-        if pages:
-            for items in (pages,originals,revisions,reports): items.pop(at)
-            at=max(0,min(at,len(pages)-1))
-        return preview() if pages else controls()
+        s.editing=False
+        if s.pages:
+            for items in (s.pages,s.originals,s.revisions,s.reports): items.pop(s.at)
+            s.at=max(0,min(s.at,len(s.pages)-1))
+        return preview() if s.pages else controls()
     if cmd=='/edit':
-        if not pages: return controls()
-        editing=True
-        chunks(pages[at])
-        return say('Скопируй текст выше, исправь его и отправь всю страницу одним сообщением. Формулы оставь в $...$.',[('Отмена',revision+':back')])
+        if not s.pages: return controls()
+        s.editing=True
+        chunks(s.pages[s.at])
+        return say('Скопируй текст выше, исправь его и отправь всю страницу одним сообщением. Формулы оставь в $...$.',[('Отмена',s.revision+':back')])
     if cmd=='/back':
-        editing=False
+        s.editing=False
         return controls()
     if cmd=='/done':
-        if not pages: return controls()
-        source='\n\n'.join(pages)
-        editing=False
+        if not s.pages: return controls()
+        source='\n\n'.join(s.pages)
+        s.editing=False
         return ask_name(None,source,True)
-    if editing:
+    if s.editing:
         if not cmd.strip() or cmd.startswith('/'): return say('Пришли исправленный текст или нажми /back.')
-        if len('\n\n'.join(pages[:at]+[cmd]+pages[at+1:]))>16000: return say('Слишком много текста. Сократи страницу или нажми /back.')
-        pages[at]=cmd.strip()
-        editing=False
+        if len('\n\n'.join(s.pages[:s.at]+[cmd]+s.pages[s.at+1:]))>16000: return say('Слишком много текста. Сократи страницу или нажми /back.')
+        s.pages[s.at]=cmd.strip()
+        s.editing=False
         return preview()
     if is_image(msg): return add_page(msg)
-    if pages: return controls()
+    if s.pages: return controls()
     source=getsource(msg)
     say('Готовлю конспект и приложение с исходным текстом…')
     parts=[]
@@ -640,48 +706,62 @@ def handle(u):
     source='\n\n'.join(reviewed)
     return ask_name(blob,source,False)
 
+def process_job(u):
+    uid = chat_id(u)
+    try:
+        handle(u)
+    except Exception as e:
+        print('Processing error',type(e).__name__,flush=True)
+        if uid:
+            try: tg('sendMessage',chat_id=uid,text=str(e) if isinstance(e,Problem) else 'Ошибка обработки. Повтори запрос позже.')
+            except Exception: pass
+
 def worker():
     while True:
-        u=jobs.get()
-        try: handle(u)
-        except Exception as e:
-            print('Processing error',type(e).__name__,flush=True)
-            try:
-                if owner: say(str(e) if isinstance(e,Problem) else 'Ошибка обработки. Повтори запрос или проверь Logs в Render.')
-            except Exception: pass
-        finally: jobs.task_done()
+        try: u=jobs.get(timeout=60)
+        except Empty:
+            with lock: expire_chats(monotonic())
+            continue
+        try: process_job(u)
+        finally:
+            uid=chat_id(u)
+            with lock:
+                if busy_chats[uid]>1: busy_chats[uid]-=1
+                else: busy_chats.pop(uid,None)
+                if uid in chats: chats[uid].touched=monotonic()
+            jobs.task_done()
 
-WELCOME='📓 LectureFlow  ·  Записи в PDF\n\nОтправь фото тетради. Я распознаю почерк, оформлю формулы и проверю смысл.\n\nПроверь страницу, добавь ещё фото или нажми «Создать PDF». Все правки ИИ можно посмотреть и отменить.\n\nФото обрабатывает Cloudflare AI.'
+WELCOME='📓 LectureFlow  ·  Записи в PDF\n\nОтправь фото тетради. Я распознаю почерк, оформлю формулы и проверю смысл.\n\nПроверь страницу, добавь ещё фото или нажми «Создать PDF». Все правки ИИ можно посмотреть и отменить.\n\nМатериалы обрабатывает Cloudflare AI. Не отправляй личные или конфиденциальные данные. Черновики и тесты хранятся до 2 часов бездействия или до перезапуска.'
 
 def quick_reply(update):
     msg=update.get('message') or {}
-    chat=msg.get('chat') or {}
-    if chat.get('type')!='private': return
+    uid=chat_id(update)
+    if not uid or not msg: return
     text=(msg.get('text') or '').strip().casefold()
     command=text.partition(' ')[0].partition('@')[0]
-    if text in ('старт','start','/старт') and not (editing or pending):
+    s=chats.get(uid)
+    busy=bool(busy_chats[uid])
+    if s and not busy and monotonic()-s.touched>=CHAT_TTL:
+        chats.pop(uid,None)
+        s=None
+    if text in ('старт','start','/старт') and not (s and (s.editing or s.pending)):
         command='/start'
     if command not in ('/start','/id'): return
-    uid=str(chat['id'])
-    allowed=uid==owner
-    busy=bool(jobs.unfinished_tasks)
-    print('Command',command,'owner_match',allowed,'busy',busy,flush=True)
-    reply=dict(method='sendMessage',chat_id=chat['id'])
+    reply=dict(method='sendMessage',chat_id=int(uid))
     if command=='/id':
         reply['text']='Твой ID — '+uid
-    elif not allowed:
-        reply['text']='Бот доступен владельцу. Если это твой бот, сравни результат /id со значением OWNER_ID на Render.'
     elif busy:
         reply['text']='Я на связи. Ещё обрабатываю предыдущий запрос. Повторно отправлять его не нужно.'
-    elif pending:
-        k=pending['key']
+    elif s and s.pending:
+        k=s.pending['key']
         reply.update(text='Как назвать PDF? Напиши название или выбери действие.',
             reply_markup={'inline_keyboard':[[dict(text='LectureFlow.pdf',callback_data=k+':default'),dict(text='Назад',callback_data=k+':return')]]})
     else:
         reply.update(text=WELCOME,reply_markup={'inline_keyboard':[[dict(text='Как пользоваться',callback_data='info')]]})
-        if pages: reply['text']+='\n\nВ черновике страниц — '+str(len(pages))+'. Вернуться к страницам — /back.'
-        if session: reply['text']+='\n\nОткрыть тест — /quiz.'
-        if editing: reply['text']+='\n\nСейчас открыто редактирование. Для выхода нажми /back.'
+        if s and s.pages: reply['text']+='\n\nВ черновике страниц — '+str(len(s.pages))+'. Вернуться к страницам — /back.'
+        if s and s.session: reply['text']+='\n\nОткрыть тест — /quiz.'
+        if s and s.editing: reply['text']+='\n\nСейчас открыто редактирование. Для выхода нажми /back.'
+    if s and not busy: s.touched=monotonic()
     return reply
 
 def app(e,start):
@@ -706,10 +786,18 @@ def app(e,start):
                     reply=quick_reply(u)
                     if reply:
                         seen.append(u['update_id'])
-                    elif jobs.full(): status='503 Service Unavailable'
                     else:
-                        jobs.put_nowait(u)
-                        seen.append(u['update_id'])
+                        uid=chat_id(u)
+                        if not uid:
+                            seen.append(u['update_id'])
+                        elif busy_chats[uid]>=MAX_CHAT_JOBS or jobs.full():
+                            reply=dict(method='sendMessage',chat_id=int(uid),
+                                text='Сейчас очередь занята. Дождись обработки предыдущих запросов и отправь сообщение снова.')
+                            seen.append(u['update_id'])
+                        else:
+                            busy_chats[uid]+=1
+                            jobs.put_nowait(u)
+                            seen.append(u['update_id'])
             if reply:
                 # Keep slow OCR and AI tasks independent from command delivery.
                 data={k:v for k,v in reply.items() if k!='method'}
