@@ -21,10 +21,10 @@ lock = threading.Lock()
 session = {}
 class Problem(Exception): pass
 
-def post(url, data, headers=None):
+def post(url, data, headers=None, timeout=150):
     req = urllib.request.Request(url,json.dumps(data).encode(),
         {'Content-Type':'application/json', **(headers or {})})
-    with urllib.request.urlopen(req,timeout=150) as r:
+    with urllib.request.urlopen(req,timeout=timeout) as r:
         payload=json.load(r)
         if headers and isinstance(payload,dict) and 'choices' in payload: return payload
         return payload['result']
@@ -657,7 +657,10 @@ def quick_reply(update):
     msg=update.get('message') or {}
     chat=msg.get('chat') or {}
     if chat.get('type')!='private': return
-    command=(msg.get('text') or '').strip().split(' ',1)[0].split('@',1)[0]
+    text=(msg.get('text') or '').strip().casefold()
+    command=text.partition(' ')[0].partition('@')[0]
+    if text in ('старт','start','/старт') and not (editing or pending):
+        command='/start'
     if command not in ('/start','/id'): return
     uid=str(chat['id'])
     allowed=uid==owner
@@ -679,7 +682,7 @@ def quick_reply(update):
         if pages: reply['text']+='\n\nВ черновике страниц — '+str(len(pages))+'. Вернуться к страницам — /back.'
         if session: reply['text']+='\n\nОткрыть тест — /quiz.'
         if editing: reply['text']+='\n\nСейчас открыто редактирование. Для выхода нажми /back.'
-    return json.dumps(reply,ensure_ascii=False).encode()
+    return reply
 
 def app(e,start):
     if e['REQUEST_METHOD']=='HEAD':
@@ -689,20 +692,31 @@ def app(e,start):
     status='200 OK'
     if e['REQUEST_METHOD']=='POST':
         if e['PATH_INFO']!='/telegram' or not secret or not secrets.compare_digest(e.get('HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN',''),secret):
+            print('Telegram webhook rejected',flush=True)
             status='403 Forbidden'
         else:
             u=json.loads(e['wsgi.input'].read(min(1000000,int(e.get('CONTENT_LENGTH') or 0))))
+            reply=None
             with lock:
                 if u['update_id'] not in seen:
                     reply=quick_reply(u)
                     if reply:
                         seen.append(u['update_id'])
-                        start('200 OK',[('Content-Type','application/json')])
-                        return [reply]
-                    if jobs.full(): status='503 Service Unavailable'
+                    elif jobs.full(): status='503 Service Unavailable'
                     else:
                         jobs.put_nowait(u)
                         seen.append(u['update_id'])
+            if reply:
+                # Keep slow OCR and AI tasks independent from command delivery.
+                data={k:v for k,v in reply.items() if k!='method'}
+                try:
+                    post(base+'sendMessage',data,timeout=5)
+                    print('Command sent',flush=True)
+                except (OSError,ValueError,TypeError,KeyError) as err:
+                    print('Command send failed',type(err).__name__,getattr(err,'code',None),flush=True)
+                    # Telegram can also execute a Bot API call in a webhook response.
+                    start('200 OK',[('Content-Type','application/json')])
+                    return [json.dumps(reply,ensure_ascii=False).encode()]
     start(status,[('Content-Type','text/plain')])
     return [b'LectureFlow']
 
@@ -714,3 +728,9 @@ if env.get('RENDER_EXTERNAL_URL'):
         raise RuntimeError('Webhook setup failed. Check BOT_TOKEN and WEBHOOK_SECRET') from None
     threading.Thread(target=worker,daemon=True).start()
     print('Webhook ready',env.get('RENDER_GIT_COMMIT','')[:7],flush=True)
+    try:
+        info=post(base+'getWebhookInfo',{},timeout=5)
+        print('Webhook check', 'url_match',info.get('url')==env['RENDER_EXTERNAL_URL']+'/telegram',
+              'pending',info.get('pending_update_count'), 'last_error_time',info.get('last_error_date'),flush=True)
+    except Exception as err:
+        print('Webhook check failed',type(err).__name__,flush=True)

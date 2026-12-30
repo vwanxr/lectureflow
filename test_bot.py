@@ -223,7 +223,12 @@ def incoming(n,cmd,uid=1):
     raw=b.json.dumps(dict(update_id=n,message=dict(text=cmd,chat=dict(type='private',id=uid)))).encode()
     env=dict(REQUEST_METHOD='POST',PATH_INFO='/telegram',HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN=b.secret,CONTENT_LENGTH=len(raw))
     env['wsgi.input']=b.io.BytesIO(raw)
-    return b.json.loads(b.app(env,lambda *a:None)[0])
+    with patch.object(b,'post',return_value={'message_id':22}) as send_call:
+        response=b.app(env,lambda *a:None)[0]
+        if response.startswith(b'{'): return b.json.loads(response)
+        if not send_call.called: return None
+        assert send_call.call_args.args[0].endswith('/sendMessage')
+        return send_call.call_args.args[1]
 assert 'LectureFlow' in incoming(11,'/start')['text']
 assert 'OWNER_ID' in incoming(12,'/start',2)['text']
 b.jobs.put('long task')
@@ -249,3 +254,18 @@ for title in ['Интегралы. Лекция 3.pdf','Ш'*80,'LectureFlow']:
     send(text='/done')
     b.finish(title)
 print('Named headers OK')
+
+for n,cmd in enumerate(['старт',' Старт ','START','/start@LectureFlowBot','/start demo','/СТАРТ'],25):
+    assert 'LectureFlow' in incoming(n,cmd)['text']
+    assert incoming(n,cmd) is None
+b.pending.update(key='demo')
+assert b.quick_reply(dict(message=message('Старт'))) is None
+assert 'назвать' in b.quick_reply(dict(message=message('/start')))['text']
+b.pending.clear()
+raw=b.json.dumps(dict(update_id=60,message=message('/start'))).encode()
+env=dict(REQUEST_METHOD='POST',PATH_INFO='/telegram',HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN=b.secret,CONTENT_LENGTH=len(raw))
+env['wsgi.input']=b.io.BytesIO(raw)
+with patch.object(b,'post',side_effect=TimeoutError()):
+    fallback=b.json.loads(b.app(env,lambda *a:None)[0])
+    assert fallback['method']=='sendMessage' and 'LectureFlow' in fallback['text']
+print('Start aliases and fallback OK')
