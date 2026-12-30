@@ -163,3 +163,57 @@ for eq in [r'\frac{a}{b}',r'\[\int_0^1 x^2\,dx\]',r'\(x^{12}\)',r'\begin{pmatrix
     with fitz.open(stream=b.transcript_pdf([eq]),filetype='pdf') as doc:
         assert len(doc[0].get_images())==1,eq
 print('Filename, default, back, real LaTeX rendering OK')
+
+# Exercise actual model and Telegram payloads with offline HTTP fixtures.
+import importlib
+from unittest.mock import patch
+importlib.reload(b)
+b.owner='1'
+b.env.update(CF_TOKEN='test',CF_ACCOUNT_ID='test')
+items=b.json.loads(fake('JSON',src))
+def reply(data):
+    return b.io.BytesIO(b.json.dumps(data).encode())
+def start_quiz():
+    b.session.clear()
+    b.session.update(key='demo',source=src)
+def api(req,**kw):
+    if 'cloudflare' in req.full_url:
+        return reply(responses.pop(0))
+    data=b.json.loads(req.data)
+    if 'text' in data:
+        if data['text'].startswith('1/5') and fail:
+            fail.pop()
+            raise TimeoutError()
+        sent.append(data['text'])
+    return reply(dict(result=True))
+with patch.object(b.urllib.request,'urlopen',api):
+    fail=[True]
+    start_quiz()
+    responses=[{'result':None},{'choices':[{'message':{'content':b.json.dumps(items)}}]}]
+    click('yes')
+    assert '/quiz' in sent[-1] and not responses
+    send(text='/quiz')
+    assert sent[-1].startswith('1/5')
+    for n in range(5): click(str(n)+':1')
+    assert '100%' in sent[-1]
+    start_quiz()
+    responses=[{'result':{'response':'[]'}},{}]
+    click('yes')
+    assert 'пять корректных' in sent[-1] and 'source' in b.session
+    responses=[{'result':{'response':items}}]
+    click('yes')
+    assert sent[-1].startswith('1/5')
+    start_quiz()
+    responses=[{'result':{'choices':[{'message':{'content':b.json.dumps(items)}}]}}]
+    click('yes')
+    assert sent[-1].startswith('1/5')
+print('Quiz fallback, Telegram retry and alternate AI formats OK')
+def limited(req,**kw):
+    if 'cloudflare' in req.full_url:
+        raise b.urllib.error.HTTPError(req.full_url,429,'rate limited',{},None)
+    return api(req,**kw)
+with patch.object(b.urllib.request,'urlopen',limited):
+    start_quiz()
+    click('yes')
+    assert 'ограничил' in sent[-1] and 'source' in b.session
+print('Rate limit OK')
