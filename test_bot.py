@@ -217,3 +217,19 @@ with patch.object(b.urllib.request,'urlopen',limited):
     click('yes')
     assert 'ограничил' in sent[-1] and 'source' in b.session
 print('Rate limit OK')
+
+b.secret='test-secret'
+def incoming(n,cmd,uid=1):
+    raw=b.json.dumps(dict(update_id=n,message=dict(text=cmd,chat=dict(type='private',id=uid)))).encode()
+    env=dict(REQUEST_METHOD='POST',PATH_INFO='/telegram',HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN=b.secret,CONTENT_LENGTH=len(raw))
+    env['wsgi.input']=b.io.BytesIO(raw)
+    return b.json.loads(b.app(env,lambda *a:None)[0])
+assert 'LectureFlow' in incoming(11,'/start')['text']
+assert 'OWNER_ID' in incoming(12,'/start',2)['text']
+b.jobs.put('long task')
+assert 'на связи' in incoming(13,'/start')['text']
+assert 'ID' in incoming(14,'/id')['text']
+b.jobs.get()
+b.jobs.task_done()
+assert b.app({'REQUEST_METHOD':'HEAD'},lambda *a:None)==[]
+print('Fast commands OK')

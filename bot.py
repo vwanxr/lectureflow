@@ -547,7 +547,7 @@ def handle(u):
         return deliver_quiz()
     if cmd=='/start':
         editing=False
-        say('📓 LectureFlow  ·  Записи в PDF\n\nОтправь фото тетради. Я распознаю почерк, оформлю формулы и проверю смысл.\n\nПроверь страницу, добавь ещё фото или нажми «Создать PDF». Все правки ИИ можно посмотреть и отменить.\n\nФото обрабатывает Cloudflare AI.',[('Как пользоваться','info')])
+        say(WELCOME,[('Как пользоваться','info')])
         if pages: controls()
         return
     if cmd=='/help':
@@ -626,8 +626,43 @@ def worker():
             try:
                 if owner: say(str(e) if isinstance(e,Problem) else 'Ошибка обработки. Повтори запрос или проверь Logs в Render.')
             except Exception: pass
+        finally: jobs.task_done()
+
+WELCOME='📓 LectureFlow  ·  Записи в PDF\n\nОтправь фото тетради. Я распознаю почерк, оформлю формулы и проверю смысл.\n\nПроверь страницу, добавь ещё фото или нажми «Создать PDF». Все правки ИИ можно посмотреть и отменить.\n\nФото обрабатывает Cloudflare AI.'
+
+def quick_reply(update):
+    msg=update.get('message') or {}
+    chat=msg.get('chat') or {}
+    if chat.get('type')!='private': return
+    command=(msg.get('text') or '').strip().split(' ',1)[0].split('@',1)[0]
+    if command not in ('/start','/id'): return
+    uid=str(chat['id'])
+    allowed=uid==owner
+    busy=bool(jobs.unfinished_tasks)
+    print('Command',command,'owner_match',allowed,'busy',busy,flush=True)
+    reply=dict(method='sendMessage',chat_id=chat['id'])
+    if command=='/id':
+        reply['text']='Твой ID — '+uid
+    elif not allowed:
+        reply['text']='Бот доступен владельцу. Если это твой бот, сравни результат /id со значением OWNER_ID на Render.'
+    elif busy:
+        reply['text']='Я на связи. Ещё обрабатываю предыдущий запрос. Повторно отправлять его не нужно.'
+    elif pending:
+        k=pending['key']
+        reply.update(text='Как назвать PDF? Напиши название или выбери действие.',
+            reply_markup={'inline_keyboard':[[dict(text='LectureFlow.pdf',callback_data=k+':default'),dict(text='Назад',callback_data=k+':return')]]})
+    else:
+        reply.update(text=WELCOME,reply_markup={'inline_keyboard':[[dict(text='Как пользоваться',callback_data='info')]]})
+        if pages: reply['text']+='\n\nВ черновике страниц — '+str(len(pages))+'. Вернуться к страницам — /back.'
+        if session: reply['text']+='\n\nОткрыть тест — /quiz.'
+        if editing: reply['text']+='\n\nСейчас открыто редактирование. Для выхода нажми /back.'
+    return json.dumps(reply,ensure_ascii=False).encode()
 
 def app(e,start):
+    if e['REQUEST_METHOD']=='HEAD':
+        start('200 OK',[])
+        return []
+
     status='200 OK'
     if e['REQUEST_METHOD']=='POST':
         if e['PATH_INFO']!='/telegram' or not secret or not secrets.compare_digest(e.get('HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN',''),secret):
@@ -636,6 +671,11 @@ def app(e,start):
             u=json.loads(e['wsgi.input'].read(min(1000000,int(e.get('CONTENT_LENGTH') or 0))))
             with lock:
                 if u['update_id'] not in seen:
+                    reply=quick_reply(u)
+                    if reply:
+                        seen.append(u['update_id'])
+                        start('200 OK',[('Content-Type','application/json')])
+                        return [reply]
                     if jobs.full(): status='503 Service Unavailable'
                     else:
                         jobs.put_nowait(u)
@@ -650,4 +690,4 @@ if env.get('RENDER_EXTERNAL_URL'):
     except Exception as e:
         raise RuntimeError('Webhook setup failed. Check BOT_TOKEN and WEBHOOK_SECRET') from None
     threading.Thread(target=worker,daemon=True).start()
-    print('Webhook ready',flush=True)
+    print('Webhook ready',env.get('RENDER_GIT_COMMIT','')[:7],flush=True)
