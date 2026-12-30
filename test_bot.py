@@ -5,7 +5,7 @@ calls=[]
 sent=[]
 files=[]
 b.say=lambda *args: sent.append(args[0])
-b.sendpdf=files.append
+b.sendpdf=lambda blob,**kw: files.append(blob)
 b.tg=lambda *a,**k: None
 src=Path('example.txt').read_text()
 def fake(task,source):
@@ -20,10 +20,12 @@ def message(text):
 def click(action):
     b.handle(dict(callback_query=dict(message=message(''),data=b.session['key']+':'+action,id=1)))
 b.handle(dict(message=message(src)))
+assert b.pending; b.finish('Мои записи.pdf')
 assert 'Круговорот' in b.extract('x.pdf',files[0])
 click('no')
 assert len(calls)==1 and not b.session
 b.handle(dict(message=message(src)))
+assert b.pending; b.finish('Мои записи.pdf')
 click('yes')
 for j in range(5): click(f'{j}:1')
 assert '100%' in sent[-1] and len(calls)==3
@@ -63,6 +65,7 @@ except b.Problem: pass
 else: raise AssertionError()
 assert len(b.pages)==1
 send(text='/done')
+b.finish('Записи')
 assert not b.pages and len(files)==3
 click('no')
 print('Photos OK')
@@ -81,12 +84,14 @@ assert b.pages==['Тема 1']
 button('edit')
 send(text='Тема 2')
 button('pdf')
+b.finish('Формулы')
 assert 'Тема 2' in b.extract('x.pdf',files[-1]) and not b.pages
 answers=[('length','bad'),('length','bad'),('stop','Верх'),('stop','Низ'),('stop','А < Б & В<END_OCR>')]
 photo()
 photo()
 assert b.pages==['Верх\nНиз','А < Б & В']
 button('pdf')
+b.finish('Формулы')
 result=b.extract('x.pdf',files[-1])
 assert result.index('Верх') < result.index('Низ') < result.index('А < Б & В') and 'bad' not in result
 assert len(b.PdfReader(b.io.BytesIO(files[-1])).pages)==2
@@ -99,7 +104,7 @@ print('Retry, split, edit, short and multi-page PDF OK')
 
 # OCR -> semantic correction -> formatted preview -> recover original -> PDF
 photos=[]
-def upload(blob,photo=False):
+def upload(blob,photo=False,filename=None):
     (photos if photo else files).append(blob)
 b.sendpdf=upload
 def check(task,source):
@@ -120,13 +125,41 @@ send(text=r'$$\frac{1}{2}+\frac{1}{2}=1$$')
 button('next')
 assert b.at==1
 button('pdf')
+b.finish('Формулы')
 assert not b.pages and not b.originals
 import fitz
 with fitz.open(stream=files[-1],filetype='pdf') as doc:
     assert len(doc)==2 and all(p.get_images() for p in doc)
 w=[]
-b.transcript_pdf([r'$\unknowncommand{z}$'],w)
-assert w
+try: b.transcript_pdf([r'$\unknowncommand{z}$'],w)
+except b.equations.Invalid: pass
+else: raise AssertionError()
 b.model=lambda *_:'broken response'
 assert b.review('А')[0]=='А'
 print('Math preview, corrections, fallback, restore, navigation and PDF OK')
+
+names=[]
+def save(blob,photo=False,filename=None):
+    if not photo: names.append(filename)
+b.sendpdf=save
+answers=[('stop','Квадрат x² + y² = 1.')]
+photo()
+button('pdf')
+assert b.pending and not names
+send(text='Математика 1.pdf')
+assert names==['Математика 1.pdf'] and not b.pending
+answers=[('stop',r'$$\begin{pmatrix}1&2\\3&4\end{pmatrix}$$')]
+photo()
+button('pdf')
+def name_button(action):
+    b.handle(dict(callback_query=dict(message=message(''),data=b.pending['key']+':'+action,id=2)))
+name_button('return')
+assert b.pages and not b.pending
+button('pdf')
+name_button('default')
+assert names[-1]=='LectureFlow.pdf'
+assert b.filename('Тест.PDF.pdf')=='Тест.pdf'
+for eq in [r'\frac{a}{b}',r'\[\int_0^1 x^2\,dx\]',r'\(x^{12}\)',r'\begin{pmatrix}1&2\\3&4\end{pmatrix}',r'$$\sum_{k=1}^n k$$','a⁴ + b² = 0']:
+    with fitz.open(stream=b.transcript_pdf([eq]),filetype='pdf') as doc:
+        assert len(doc[0].get_images())==1,eq
+print('Filename, default, back, real LaTeX rendering OK')

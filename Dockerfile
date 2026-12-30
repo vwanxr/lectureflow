@@ -1,16 +1,16 @@
 FROM python:3.12-slim
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends fonts-dejavu-core && \
+    apt-get install -y --no-install-recommends fonts-dejavu-core texlive-latex-base texlive-fonts-recommended && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /bot
 
-RUN pip install --no-cache-dir gunicorn pillow reportlab pypdf python-docx matplotlib==3.10.8 pymupdf
+RUN pip install --no-cache-dir gunicorn pillow reportlab pypdf python-docx pymupdf
 
-COPY bot.py .
+COPY bot.py equations.py .
 
-ENV HOME=/tmp MPLCONFIGDIR=/tmp/mpl MPLBACKEND=Agg
+ENV HOME=/tmp
 
 USER nobody
 

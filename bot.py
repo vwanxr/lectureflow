@@ -1,3 +1,4 @@
+import equations
 import os, json, io, secrets, threading, urllib.request, urllib.error
 from queue import Queue
 from collections import deque
@@ -36,8 +37,8 @@ def say(text,buttons=None):
         kw['reply_markup']={'inline_keyboard':[[dict(text=t,callback_data=d) for t,d in row] for row in rows]}
     tg('sendMessage',chat_id=owner,text=text,**kw)
 
-def sendpdf(blob,photo=False):
-    field,name,mime,method=('photo','page.png','image/png','sendPhoto') if photo else ('document','LectureFlow.pdf','application/pdf','sendDocument')
+def sendpdf(blob,photo=False,filename='LectureFlow.pdf'):
+    field,name,mime,method=('photo','page.png','image/png','sendPhoto') if photo else ('document',filename,'application/pdf','sendDocument')
     b = secrets.token_hex(16)
     body = (f'--{b}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{owner}\r\n'
             f'--{b}\r\nContent-Disposition: form-data; name="{field}"; filename="{name}"\r\n'
@@ -227,7 +228,7 @@ def controls():
 def preview():
     text=pages[at]
     say(f'Страница {at+1} · '+('С правками ИИ' if text==revisions[at] and text!=originals[at] else 'Текущая версия'))
-    if '$' in text or '\\[' in text or '\\(' in text:
+    if '$' in equations.normalize(text) or '\\[' in text or '\\(' in text:
         try:
             import fitz
             with fitz.open(stream=transcript_pdf([text]),filetype='pdf') as doc:
@@ -263,26 +264,49 @@ def reset_pages():
     editing=False
     for items in (pages,originals,revisions,reports): items.clear()
 
+pending={}
+
+def ask_name(blob,source,from_pages):
+    pending.update(blob=blob,source=source,from_pages=from_pages,key=secrets.token_hex(6))
+    name_prompt()
+
+def name_prompt():
+    k=pending['key']
+    say('📄 Как назвать PDF?\n\nНапиши название одним сообщением, например «Интегралы · лекция 3». Расширение .pdf добавлю сам.',
+        [[('Оставить LectureFlow.pdf',k+':default')],[('К страницам' if pending['from_pages'] else 'Отменить экспорт',k+':return')]])
+
+def filename(title):
+    title=re.sub(r'[\x00-\x1f\x7f/\\:*?"<>|\u202a-\u202e\u2066-\u2069]',' ',title)
+    title=' '.join(title.split()).strip(' .')
+    title=re.sub(r'(?:\.pdf)+$','',title,flags=re.I).strip(' .')
+    if not title or len(title)>80 or len(title.encode())>235:
+        raise Problem('Введи название от 1 до 80 символов без расширения или выбери готовое имя.')
+    return title+'.pdf'
+
+def finish(title):
+    name=filename(title)
+    sendpdf(pending['blob'],filename=name)
+    source=pending['source']
+    if pending['from_pages']: reset_pages()
+    pending.clear()
+    session.clear()
+    if len(source)<120: return say('Готово! Для нового документа пришли ещё фото.')
+    key=secrets.token_hex(5)
+    session.update(key=key,source=source)
+    say('Проверить знания по записям?',[('Пройти тест',key+':yes'),('Завершить',key+':no')])
+
 def markup(line,folder,warnings):
-    parts=re.split(r'(\$\$[^$]+\$\$|\$[^$]+\$)',line)
+    parts=re.split('('+equations.MATH.pattern+')',line)
     for j,part in enumerate(parts):
         if not j%2:
+            if '$' in part or re.search(r'\\[A-Za-z]+',part): raise equations.Invalid(line)
             parts[j]=escape(part).replace('  ','&#160;&#160;')
             continue
-        expr=part.strip('$').strip().replace(r'\tfrac',r'\frac')
-        try:
-            if len(expr)>650 or expr.count('{')>90: raise ValueError()
-            from matplotlib.mathtext import math_to_image
-            from matplotlib.font_manager import FontProperties
-            path=os.path.join(folder,secrets.token_hex(10)+'.png')
-            math_to_image('$'+expr+'$',path,prop=FontProperties(size=15 if part.startswith('$$') else 13),dpi=240,format='png',color='#123C54')
-            with Image.open(path) as pic: w,h=pic.size
-            scale=min(.30,470/w,110/h)
-            if scale<.16: raise ValueError()
-            parts[j]=f'<img src="{path}" width="{w*scale}" height="{h*scale}" valign="middle"/>'
-        except Exception:
-            warnings.append(part)
-            parts[j]=escape(part)
+        png,w,h=equations.typeset(part.strip('$').strip(),part.startswith('$$'))
+        path=os.path.join(folder,secrets.token_hex(10)+'.png')
+        with open(path,'wb') as f: f.write(png)
+        scale=min(1.15 if part.startswith('$$') else 1,470/w,185/h)
+        parts[j]=f'<img src="{path}" width="{w*scale}" height="{h*scale}" valign="middle"/>'
     return ''.join(parts)
 
 def transcript_pdf(sheets,warnings=None):
@@ -306,12 +330,14 @@ def build_pdf(sheets,folder,warnings):
     story=[]
     for i,sheet in enumerate(sheets):
         if i: story.append(PageBreak())
-        sheet=sheet.replace(r'\[','$$').replace(r'\]','$$').replace(r'\(','$').replace(r'\)','$')
-        sheet=re.sub(r'\$\$(.*?)\$\$',lambda m:'$$'+' '.join(m[1].splitlines())+'$$',sheet,flags=re.S)
+        sheet=equations.normalize(sheet)
         for line in sheet.expandtabs(4).splitlines():
             if not line.strip(): story.append(Spacer(1,10))
             else:
-                body=markup(line,folder,warnings)
+                try: body=markup(line,folder,warnings)
+                except equations.Invalid as err:
+                    err.page=i
+                    raise
                 centered=line.strip().startswith('$$') and line.strip().endswith('$$')
                 story.append(Paragraph(body,ParagraphStyle('eq',parent=style,alignment=1,spaceBefore=7,spaceAfter=10) if centered else style))
     doc.build(story,onFirstPage=frame,onLaterPages=frame)
@@ -354,7 +380,7 @@ def notes_pdf(notes,source,folder):
     for title,body in [('Подробный конспект',notes),('Исходные записи',source)]:
         if story: story.append(PageBreak())
         story.append(Paragraph(title,ParagraphStyle('t',fontName='Bold',fontSize=21,leading=27,spaceAfter=18,textColor='#146566')))
-        for line in body.splitlines():
+        for line in equations.normalize(body).splitlines():
             if not line.strip(): continue
             h=line.startswith('#') and body==notes
             s=ParagraphStyle('s',fontName='Bold' if h else 'Book',fontSize=14 if h else 11,autoLeading='max',leading=20 if h else 16,spaceAfter=8,textColor='#154761' if h else '#202E37')
@@ -394,6 +420,13 @@ def handle(u):
         try: tg('answerCallbackQuery',callback_query_id=cb['id'])
         except Exception: pass
         key,_,action=cb.get('data','').partition(':')
+        if pending:
+            if key!=pending['key']: return name_prompt()
+            if action=='default': return finish('LectureFlow')
+            if action=='return':
+                pending.clear()
+                return controls() if pages else say('Экспорт отменён. Пришли новый материал.')
+            return name_prompt()
         if key=='info': return handle(dict(message=dict(chat=chat,text='/help')))
         if action in ('pdf','edit','undo','view','prev','next','add','changes','restore','apply','ask','help','back','raw'):
             if key!=revision or not pages: return say('Эта кнопка устарела. Открой /start для текущего меню.')
@@ -440,6 +473,12 @@ def handle(u):
         session.clear()
         return say(f'Результат — {score} из 5 ({score*20}%). Пришли следующую лекцию.')
     cmd=msg.get('text','')
+    if pending:
+        if cmd=='/cancel':
+            pending.clear()
+            return controls() if pages else say('Экспорт отменён.')
+        if not cmd.strip() or cmd.startswith('/'): return name_prompt()
+        return finish(cmd)
     if cmd=='/start':
         editing=False
         say('📓 LectureFlow  ·  Записи в PDF\n\nОтправь фото тетради. Я распознаю почерк, оформлю формулы и проверю смысл.\n\nПроверь страницу, добавь ещё фото или нажми «Создать PDF». Все правки ИИ можно посмотреть и отменить.\n\nФото обрабатывает Cloudflare AI.',[('Как пользоваться','info')])
@@ -447,7 +486,7 @@ def handle(u):
         return
     if cmd=='/help':
         editing=False
-        say('📷 Снимай по одной странице и отправляй по порядку. До 10 фото JPEG/PNG по 8 МБ и 16 000 знаков.\n\n«Правки ИИ» покажут, что изменилось. Проверь знаки, степени и числа. Для ручной правки пиши формулы в $...$, например $x^2$ или $\\frac{1}{2}$.\n\n«Создать PDF» объединит все страницы. После сохранения можно пройти тест.\n\nТекстовые PDF, DOCX и TXT до 2 МБ обрабатываются отдельно. Черновик хранится до перезапуска. /cancel очистит его.')
+        say('📷 Снимай по одной странице и отправляй по порядку. До 10 фото JPEG/PNG по 8 МБ и 16 000 знаков.\n\n«Правки ИИ» покажут, что изменилось. Проверь знаки, степени и числа. Для ручной правки пиши формулы в $...$, например $x^2$ или $\\frac{1}{2}$.\n\n«Создать PDF» объединит все страницы и предложит выбрать имя файла. После сохранения можно пройти тест.\n\nТекстовые PDF, DOCX и TXT до 2 МБ обрабатываются отдельно. Черновик хранится до перезапуска. /cancel очистит его.')
         if pages: controls()
         return
     if cmd=='/cancel':
@@ -471,15 +510,13 @@ def handle(u):
     if cmd=='/done':
         if not pages: return controls()
         source='\n\n'.join(pages)
-        warnings=[]
-        sendpdf(transcript_pdf(pages,warnings))
-        reset_pages()
-        session.clear()
-        if warnings: say(f'Часть формул сохранена кодом LaTeX. Не удалось набрать формул — {len(warnings)}.')
-        if len(source)<120: return say('PDF готов. Для нового документа пришли ещё фото.')
-        key=secrets.token_hex(5)
-        session.update(key=key,source=source)
-        return say('PDF готов. Проверить знания по записям?',[('Пройти тест',key+':yes'),('Завершить',key+':no')])
+        editing=False
+        try: blob=transcript_pdf(pages)
+        except equations.Invalid as err:
+            at=err.page
+            say(f'На странице {at+1} не удалось набрать формулу. Проверь скобки и команды через «Исправить». Черновик сохранён.\n\n'+str(err)[:450])
+            return controls()
+        return ask_name(blob,source,True)
     if editing:
         if not cmd.strip() or cmd.startswith('/'): return say('Пришли исправленный текст или нажми /back.')
         if len('\n\n'.join(pages[:at]+[cmd]+pages[at+1:]))>16000: return say('Слишком много текста. Сократи страницу или нажми /back.')
@@ -506,15 +543,13 @@ def handle(u):
         notes=model('Оформи формулы в LaTeX внутри $...$ на одной строке. Составь подробный учебный конспект этого фрагмента. Сохрани все темы, термины, причинные связи, числа, формулы и примеры. Не добавляй факты. Отмечай пробелы. Заголовки начинай с #, остальное обычным текстом. В конце добавь отдельную строку [END].',part)
         if not notes.endswith('[END]') or len(notes)<60: raise Problem('Не удалось подтвердить завершение конспекта. Повтори с меньшим фрагментом.')
         parts.append(notes[:-5].strip())
-    sendpdf(pdf('\n\n'.join(parts),source))
+    try: blob=pdf('\n\n'.join(parts),source)
+    except equations.Invalid as err:
+        raise Problem('Не удалось набрать формулу в конспекте или приложении. Проверь запись и пришли материал ещё раз.\n'+str(err)[:450])
     for report in review_reports:
         if report!='ИИ не предложил изменений.': chunks(report)
     source='\n\n'.join(reviewed)
-    pages.clear()
-    key=secrets.token_hex(5)
-    session.clear()
-    session.update(key=key,source=source)
-    say('Пройти тест по этой лекции?',[('Да',key+':yes'),('Нет',key+':no')])
+    return ask_name(blob,source,False)
 
 def worker():
     while True:
